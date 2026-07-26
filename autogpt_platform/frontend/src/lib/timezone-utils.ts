@@ -49,14 +49,14 @@ export function getTimezoneAbbreviation(timezone: string): string {
 
   try {
     const date = new Date();
-    const formatted = new Intl.DateTimeFormat("en-US", {
+    const tzAbbr = new Intl.DateTimeFormat("en-US", {
       timeZone: timezone,
       timeZoneName: "short",
-    }).format(date);
+    })
+      .formatToParts(date)
+      .find((part) => part.type === "timeZoneName")?.value;
 
-    // Extract the timezone abbreviation from the formatted string
-    const match = formatted.match(/[A-Z]{2,5}$/);
-    return match ? match[0] : timezone;
+    return tzAbbr || timezone;
   } catch {
     return timezone;
   }
@@ -106,9 +106,14 @@ export function getTimezoneDisplayName(timezone: string): string {
     const parts = timezone.split("/");
     const city = parts[parts.length - 1].replace(/_/g, " ");
     const abbr = getTimezoneAbbreviation(timezone);
-    return abbr ? `${city} (${abbr})` : city;
+    if (abbr && abbr !== timezone) {
+      return `${city} (${abbr})`;
+    }
+    // If abbreviation is same as timezone or not found, show timezone with underscores replaced
+    const timezoneDisplay = timezone.replace(/_/g, " ");
+    return `${city} (${timezoneDisplay})`;
   } catch {
-    return timezone;
+    return timezone.replace(/_/g, " ");
   }
 }
 

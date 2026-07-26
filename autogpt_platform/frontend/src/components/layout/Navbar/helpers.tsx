@@ -10,7 +10,13 @@ import {
   IconType,
   IconUploadCloud,
 } from "@/components/__legacy__/ui/icons";
-import { ChatsIcon, StorefrontIcon } from "@phosphor-icons/react";
+import {
+  ChatsIcon,
+  CreditCardIcon,
+  NewspaperIcon,
+  QuestionIcon,
+  StorefrontIcon,
+} from "@phosphor-icons/react";
 
 type Link = {
   name: string;
@@ -21,10 +27,6 @@ export const loggedInLinks: Link[] = [
   {
     name: "Marketplace",
     href: "/marketplace",
-  },
-  {
-    name: "Library",
-    href: "/library",
   },
   {
     name: "Build",
@@ -45,6 +47,7 @@ export type MenuItemGroup = {
     icon: IconType;
     text: string;
     href?: string;
+    external?: boolean;
     onClick?: () => void;
   }[];
 };
@@ -54,8 +57,8 @@ export const accountMenuItems: MenuItemGroup[] = [
     items: [
       {
         icon: IconType.Edit,
-        text: "Edit profile",
-        href: "/profile",
+        text: "Account",
+        href: "/settings/account",
       },
     ],
   },
@@ -64,7 +67,7 @@ export const accountMenuItems: MenuItemGroup[] = [
       {
         icon: IconType.LayoutDashboard,
         text: "Creator Dashboard",
-        href: "/profile/dashboard",
+        href: "/settings/creator-dashboard",
       },
       {
         icon: IconType.UploadCloud,
@@ -77,7 +80,7 @@ export const accountMenuItems: MenuItemGroup[] = [
       {
         icon: IconType.Settings,
         text: "Settings",
-        href: "/profile/settings",
+        href: "/settings",
       },
     ],
   },
@@ -91,33 +94,106 @@ export const accountMenuItems: MenuItemGroup[] = [
   },
 ];
 
-export function getAccountMenuItems(userRole?: string): MenuItemGroup[] {
+export function getAccountMenuItems(
+  userRole?: string,
+  newLayout = false,
+): MenuItemGroup[] {
+  return newLayout
+    ? getNewLayoutAccountMenuItems(userRole)
+    : getClassicAccountMenuItems(userRole);
+}
+
+// New sidebar layout grouping — gated behind the AUTOGPT_NEW_LAYOUT flag.
+function getNewLayoutAccountMenuItems(userRole?: string): MenuItemGroup[] {
+  const footerItems: MenuItemGroup["items"] = [
+    {
+      icon: IconType.WhatsNew,
+      text: "What's new",
+      href: "https://agpt.co/changelog",
+      external: true,
+    },
+    {
+      icon: IconType.Help,
+      text: "Help & Docs",
+      href: "https://agpt.co/docs",
+      external: true,
+    },
+  ];
+
+  if (userRole === "admin") {
+    footerItems.push({
+      icon: IconType.Sliders,
+      text: "Admin",
+      href: "/admin/marketplace",
+    });
+  }
+
+  footerItems.push({
+    icon: IconType.LogOut,
+    text: "Log out",
+  });
+
+  return [
+    {
+      items: [
+        {
+          icon: IconType.Edit,
+          text: "Profile",
+          href: "/settings/profile",
+        },
+        {
+          icon: IconType.Settings,
+          text: "Settings",
+          href: "/settings/account",
+        },
+        {
+          icon: IconType.Billing,
+          text: "Billing",
+          href: "/settings/billing",
+        },
+      ],
+    },
+    {
+      items: footerItems,
+    },
+  ];
+}
+
+// Classic Navbar grouping (unchanged, pre-new-layout).
+function getClassicAccountMenuItems(userRole?: string): MenuItemGroup[] {
   const baseMenuItems: MenuItemGroup[] = [
     {
       items: [
         {
           icon: IconType.Edit,
-          text: "Edit profile",
-          href: "/profile",
+          text: "Profile",
+          href: "/settings/profile",
         },
-      ],
-    },
-    {
-      items: [
+        {
+          icon: IconType.Settings,
+          text: "Settings",
+          href: "/settings/account",
+        },
+        {
+          icon: IconType.Billing,
+          text: "Billing",
+          href: "/settings/billing",
+        },
         {
           icon: IconType.LayoutDashboard,
           text: "Creator Dashboard",
-          href: "/profile/dashboard",
+          href: "/settings/creator-dashboard",
         },
         {
-          icon: IconType.UploadCloud,
-          text: "Publish an agent",
+          icon: IconType.Help,
+          text: "Help & Docs",
+          href: "https://agpt.co/docs",
+          external: true,
         },
       ],
     },
   ];
 
-  // Add admin menu item for admin users
   if (userRole === "admin") {
     baseMenuItems.push({
       items: [
@@ -130,32 +206,20 @@ export function getAccountMenuItems(userRole?: string): MenuItemGroup[] {
     });
   }
 
-  // Add settings and logout
-  baseMenuItems.push(
-    {
-      items: [
-        {
-          icon: IconType.Settings,
-          text: "Settings",
-          href: "/profile/settings",
-        },
-      ],
-    },
-    {
-      items: [
-        {
-          icon: IconType.LogOut,
-          text: "Log out",
-        },
-      ],
-    },
-  );
+  baseMenuItems.push({
+    items: [
+      {
+        icon: IconType.LogOut,
+        text: "Log out",
+      },
+    ],
+  });
 
   return baseMenuItems;
 }
 
 export function getAccountMenuOptionIcon(icon: IconType) {
-  const iconClass = "w-5 h-5";
+  const iconClass = "size-4";
   switch (icon) {
     case IconType.LayoutDashboard:
       return <StorefrontIcon className={iconClass} />;
@@ -177,6 +241,12 @@ export function getAccountMenuOptionIcon(icon: IconType) {
       return <IconSliders className={iconClass} />;
     case IconType.Chat:
       return <ChatsIcon className={iconClass} />;
+    case IconType.Billing:
+      return <CreditCardIcon className={iconClass} />;
+    case IconType.Help:
+      return <QuestionIcon className={iconClass} />;
+    case IconType.WhatsNew:
+      return <NewspaperIcon className={iconClass} />;
     default:
       return <IconRefresh className={iconClass} />;
   }

@@ -1,5 +1,7 @@
-import { getGetV1GetSpecificCredentialByIdQueryOptions } from "@/app/api/__generated__/endpoints/integrations/integrations";
-import type { OAuth2Credentials } from "@/app/api/__generated__/models/oAuth2Credentials";
+import {
+  getGetV1GetSpecificCredentialByIdQueryOptions,
+  postV1GetPickerToken,
+} from "@/app/api/__generated__/endpoints/integrations/integrations";
 import { useToast } from "@/components/molecules/Toast/use-toast";
 import useCredentials from "@/hooks/useCredentials";
 import type { CredentialsMetaInput } from "@/lib/autogpt-server-api/types";
@@ -15,6 +17,36 @@ import {
   normalizePickerResponse,
   scopesIncludeDrive,
 } from "./helpers";
+import { okData } from "@/app/api/helpers";
+
+export async function fetchPickerAccessToken(
+  credentialId: string,
+): Promise<string> {
+  const response = await postV1GetPickerToken("google", credentialId);
+  const token = okData(response)?.access_token;
+  if (!token) {
+    throw new Error(
+      "Server did not return an access token for the Google Drive picker.",
+    );
+  }
+  return token;
+}
+
+/**
+ * Whether a saved credential's granted scopes cover every scope the picker
+ * is asking for.  Pulled out of openPicker() so the scope-gate can be
+ * exercised directly — the hook flow around it needs a browser env and
+ * is hard to test in isolation.  `undefined` required-scopes is treated
+ * as "no scope requirement".
+ */
+export function hasAllRequiredScopes(
+  credentialScopes: readonly string[] | null | undefined,
+  requiredScopes: readonly string[] | null | undefined,
+): boolean {
+  if (!requiredScopes || requiredScopes.length === 0) return true;
+  const granted = new Set(credentialScopes || []);
+  return requiredScopes.every((scope) => granted.has(scope));
+}
 
 const defaultScopes = ["https://www.googleapis.com/auth/drive.file"];
 
@@ -34,7 +66,9 @@ export type Props = {
   disableThumbnails?: boolean;
   buttonText?: string;
   disabled?: boolean;
-  onPicked: (files: NormalizedPickedFile[]) => void;
+  /** When true, requires saved platform credentials (no consent flow fallback) */
+  requirePlatformCredentials?: boolean;
+  onPicked: (files: NormalizedPickedFile[], credentialId?: string) => void;
   onCanceled: () => void;
   onError: (err: unknown) => void;
 };
@@ -65,6 +99,7 @@ export function useGoogleDrivePicker(options: Props) {
   const accessTokenRef = useRef<string | null>(null);
   const tokenClientRef = useRef<TokenClient | null>(null);
   const pickerReadyRef = useRef(false);
+  const usedCredentialIdRef = useRef<string | undefined>(undefined);
   const credentials = useCredentials(getCredentialsSchema(requestedScopes));
   const queryClient = useQueryClient();
   const isReady = pickerReadyRef.current && !!tokenClientRef.current;
@@ -114,6 +149,7 @@ export function useGoogleDrivePicker(options: Props) {
       ) {
         const credentialId =
           selectedCredential?.id || credentials.savedCredentials[0].id;
+        usedCredentialIdRef.current = credentialId;
 
         try {
           const queryOptions = getGetV1GetSpecificCredentialByIdQueryOptions(
@@ -122,37 +158,31 @@ export function useGoogleDrivePicker(options: Props) {
           );
 
           const response = await queryClient.fetchQuery(queryOptions);
+          const cred = okData(response);
 
-          if (response.status === 200 && response.data) {
-            const cred = response.data;
-            if (cred.type === "oauth2") {
-              const oauthCred = cred as OAuth2Credentials;
-              if (oauthCred.access_token) {
-                const credentialScopes = new Set(oauthCred.scopes || []);
-                const requiredScopesSet = new Set(requestedScopes);
-                const hasRequiredScopes = Array.from(requiredScopesSet).every(
-                  (scope) => credentialScopes.has(scope),
-                );
-
-                if (!hasRequiredScopes) {
-                  const error = new Error(
-                    "The saved Google OAuth credentials do not have the required permissions. Please sign in again with the correct permissions.",
-                  );
-                  toast({
-                    title: "Insufficient Permissions",
-                    description: error.message,
-                    variant: "destructive",
-                  });
-                  setHasInsufficientScopes(true);
-                  if (onError) onError(error);
-                  return;
-                }
-
-                accessTokenRef.current = oauthCred.access_token;
-                buildAndShowPicker(oauthCred.access_token);
-                return;
-              }
+          if (cred && cred.type === "oauth2") {
+            if (!hasAllRequiredScopes(cred.scopes, requestedScopes)) {
+              const error = new Error(
+                "The saved Google OAuth credentials do not have the required permissions. Please sign in again with the correct permissions.",
+              );
+              toast({
+                title: "Insufficient Permissions",
+                description: error.message,
+                variant: "destructive",
+              });
+              setHasInsufficientScopes(true);
+              if (onError) onError(error);
+              return;
             }
+
+            // The meta endpoint (used above for the scope check) deliberately
+            // strips `access_token` — see TestGetCredentialReturnsMetaOnly in
+            // backend/api/features/integrations/router_test.py. Mint a fresh
+            // access token via the dedicated picker-token endpoint instead.
+            const accessToken = await fetchPickerAccessToken(credentialId);
+            accessTokenRef.current = accessToken;
+            buildAndShowPicker(accessToken);
+            return;
           }
 
           const error = new Error(
@@ -176,6 +206,20 @@ export function useGoogleDrivePicker(options: Props) {
 
           return;
         }
+      }
+
+      // If platform credentials are required but none exist, show error
+      if (options?.requirePlatformCredentials) {
+        const error = new Error(
+          "Please connect your Google account in Settings before using this feature.",
+        );
+        toast({
+          title: "Google Account Required",
+          description: error.message,
+          variant: "destructive",
+        });
+        if (onError) onError(error);
+        return;
       }
 
       const token = accessTokenRef.current || (await requestAccessToken());
@@ -242,6 +286,24 @@ export function useGoogleDrivePicker(options: Props) {
   }
 
   function buildAndShowPicker(accessToken: string): void {
+    if (!developerKey) {
+      const error = new Error(
+        "Missing Google Drive Picker Configuration: developer key is not set",
+      );
+      console.error("[useGoogleDrivePicker]", error.message);
+      onError(error);
+      return;
+    }
+
+    if (!appId) {
+      const error = new Error(
+        "Missing Google Drive Picker Configuration: app ID is not set",
+      );
+      console.error("[useGoogleDrivePicker]", error.message);
+      onError(error);
+      return;
+    }
+
     const gp = window.google!.picker!;
 
     const builder = new gp.PickerBuilder()
@@ -269,19 +331,40 @@ export function useGoogleDrivePicker(options: Props) {
     });
 
     const picker = builder.build();
+
+    // Mark picker as open - prevents parent dialogs from closing on outside clicks
+    document.body.setAttribute("data-google-picker-open", "true");
+
     picker.setVisible(true);
   }
 
   function handlePickerData(data: any): void {
+    // Google Picker fires callback on multiple events: LOADED, PICKED, CANCEL
+    // Only remove the marker and process when picker is actually closed (PICKED or CANCEL)
+    const gp = window.google?.picker;
+    if (!gp || !data) return;
+
+    const action = data[gp.Response.ACTION];
+
+    // Ignore LOADED action - picker is still open
+    // Note: gp.Action.LOADED exists at runtime but not in types
+    if (action === "loaded") {
+      return;
+    }
+
+    // Remove the marker when picker closes (PICKED or CANCEL)
+    document.body.removeAttribute("data-google-picker-open");
+
     try {
       const files = normalizePickerResponse(data);
       if (files.length) {
-        onPicked(files);
+        // Pass the credential ID that was used for this picker session
+        onPicked(files, usedCredentialIdRef.current);
       } else {
         onCanceled();
       }
     } catch (e) {
-      if (onError) onError(e);
+      onError(e);
     }
   }
 
@@ -307,5 +390,6 @@ export function useGoogleDrivePicker(options: Props) {
     accessToken: accessTokenRef.current,
     selectedCredential,
     setSelectedCredential,
+    usedCredentialId: usedCredentialIdRef.current,
   };
 }

@@ -1,3 +1,8 @@
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/atoms/Tooltip/BaseTooltip";
 import { cn } from "@/lib/utils";
 import { CircleNotchIcon } from "@phosphor-icons/react/dist/ssr";
 import NextLink, { type LinkProps } from "next/link";
@@ -10,15 +15,41 @@ export function Button(props: ButtonProps) {
     variant,
     size,
     loading = false,
+    withTooltip = true,
     leftIcon,
     rightIcon,
     children,
     as = "button",
+    unmask = true,
+    asChild: _asChild, // Destructure to prevent passing to DOM
     ...restProps
   } = props;
 
   const disabled = "disabled" in props ? props.disabled : false;
   const isDisabled = disabled;
+
+  const applyUnmask = (...classes: Array<string | false | null | undefined>) =>
+    cn(...classes, unmask && "sentry-unmask");
+
+  // Extract aria-label for tooltip on icon variant
+  const ariaLabel =
+    "aria-label" in restProps ? restProps["aria-label"] : undefined;
+
+  const shouldShowTooltip =
+    variant === "icon" && ariaLabel && !loading && withTooltip;
+
+  // Helper to wrap button with tooltip if needed
+  const wrapWithTooltip = (buttonElement: React.ReactElement) => {
+    if (shouldShowTooltip) {
+      return (
+        <Tooltip>
+          <TooltipTrigger asChild>{buttonElement}</TooltipTrigger>
+          <TooltipContent>{ariaLabel}</TooltipContent>
+        </Tooltip>
+      );
+    }
+    return buttonElement;
+  };
 
   const buttonContent = (
     <>
@@ -38,9 +69,9 @@ export function Button(props: ButtonProps) {
       delete buttonRest.href;
     }
 
-    return (
+    const linkButton = (
       <button
-        className={cn(
+        className={applyUnmask(
           extendedButtonVariants({ variant: "link", className }),
           loading && "pointer-events-none opacity-60",
           isDisabled && "pointer-events-none opacity-50",
@@ -51,42 +82,50 @@ export function Button(props: ButtonProps) {
         {buttonContent}
       </button>
     );
+
+    return wrapWithTooltip(linkButton);
   }
 
   if (loading) {
     const loadingClassName =
       variant === "ghost"
-        ? cn(
+        ? applyUnmask(
             extendedButtonVariants({ variant, size, className }),
             "pointer-events-none",
           )
-        : cn(
+        : applyUnmask(
             extendedButtonVariants({ variant: "primary", size, className }),
             "pointer-events-none border-zinc-500 bg-zinc-500 text-white",
           );
 
-    return as === "NextLink" ? (
-      <NextLink
-        {...(restProps as LinkProps)}
-        className={loadingClassName}
-        aria-disabled="true"
-      >
-        <CircleNotchIcon className="h-4 w-4 animate-spin" weight="bold" />
-        {children}
-      </NextLink>
-    ) : (
+    if (as === "NextLink") {
+      return (
+        <NextLink
+          {...(restProps as LinkProps)}
+          className={loadingClassName}
+          aria-disabled="true"
+        >
+          <CircleNotchIcon className="h-4 w-4 animate-spin" weight="bold" />
+          {children}
+        </NextLink>
+      );
+    }
+
+    const loadingButton = (
       <button className={loadingClassName} disabled>
         <CircleNotchIcon className="h-4 w-4 animate-spin" weight="bold" />
         {children}
       </button>
     );
+
+    return wrapWithTooltip(loadingButton);
   }
 
   if (as === "NextLink") {
-    return (
+    const nextLinkButton = (
       <NextLink
         {...(restProps as LinkProps)}
-        className={cn(
+        className={applyUnmask(
           extendedButtonVariants({ variant, size, className }),
           loading && "pointer-events-none",
           isDisabled && "pointer-events-none opacity-50",
@@ -96,11 +135,13 @@ export function Button(props: ButtonProps) {
         {buttonContent}
       </NextLink>
     );
+
+    return wrapWithTooltip(nextLinkButton);
   }
 
-  return (
+  const regularButton = (
     <button
-      className={cn(
+      className={applyUnmask(
         extendedButtonVariants({ variant, size, className }),
         loading && "pointer-events-none",
       )}
@@ -110,4 +151,6 @@ export function Button(props: ButtonProps) {
       {buttonContent}
     </button>
   );
+
+  return wrapWithTooltip(regularButton);
 }

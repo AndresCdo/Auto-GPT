@@ -1,20 +1,23 @@
 "use client";
-import { Button } from "@/components/__legacy__/ui/button";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/__legacy__/ui/dialog";
+  getV1CheckIfOnboardingIsCompleted,
+  getV1OnboardingState,
+  patchV1UpdateOnboardingState,
+  postV1CompleteOnboardingStep,
+} from "@/app/api/__generated__/endpoints/onboarding/onboarding";
+import { PostV1CompleteOnboardingStepStep } from "@/app/api/__generated__/models/postV1CompleteOnboardingStepStep";
+import { resolveResponse } from "@/app/api/helpers";
 import { useToast } from "@/components/molecules/Toast/use-toast";
 import { useOnboardingTimezoneDetection } from "@/hooks/useOnboardingTimezoneDetection";
-import { OnboardingStep, UserOnboarding } from "@/lib/autogpt-server-api";
+import { sanitizeAuthNext } from "@/lib/auth-redirect";
+import {
+  ApiError,
+  UserOnboarding,
+  WebSocketNotification,
+} from "@/lib/autogpt-server-api";
 import { useBackendAPI } from "@/lib/autogpt-server-api/context";
 import { useSupabase } from "@/lib/supabase/hooks/useSupabase";
-import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   createContext,
   ReactNode,
@@ -25,28 +28,30 @@ import {
   useState,
 } from "react";
 import {
-  calculateConsecutiveDays,
-  createInitialOnboardingState,
-  getRunMilestoneSteps,
-  processOnboardingData,
+  decideOnboardingRedirect,
+  fromBackendUserOnboarding,
+  LocalOnboardingStateUpdate,
   shouldRedirectFromOnboarding,
+  updateOnboardingState,
 } from "./helpers";
+
+type FrontendOnboardingStep = PostV1CompleteOnboardingStepStep;
 
 const OnboardingContext = createContext<
   | {
       state: UserOnboarding | null;
-      updateState: (
-        state: Omit<Partial<UserOnboarding>, "rewardedFor">,
-      ) => void;
+      updateState: (state: LocalOnboardingStateUpdate) => void;
       step: number;
       setStep: (step: number) => void;
-      completeStep: (step: OnboardingStep) => void;
-      incrementRuns: () => void;
+      completeStep: (step: FrontendOnboardingStep) => void;
     }
   | undefined
 >(undefined);
 
-export function useOnboarding(step?: number, completeStep?: OnboardingStep) {
+export function useOnboarding(
+  step?: number,
+  completeStep?: FrontendOnboardingStep,
+) {
   const context = useContext(OnboardingContext);
 
   if (!context)
@@ -56,15 +61,13 @@ export function useOnboarding(step?: number, completeStep?: OnboardingStep) {
     if (
       !completeStep ||
       !context.state ||
-      !context.state.completedSteps ||
       context.state.completedSteps.includes(completeStep)
-    )
+    ) {
       return;
+    }
 
-    context.updateState({
-      completedSteps: [...context.state.completedSteps, completeStep],
-    });
-  }, [completeStep, context, context.updateState]);
+    context.completeStep(completeStep);
+  }, [completeStep, context]);
 
   useEffect(() => {
     if (step && context.step !== step) {
@@ -82,7 +85,6 @@ export default function OnboardingProvider({
 }) {
   const [state, setState] = useState<UserOnboarding | null>(null);
   const [step, setStep] = useState(1);
-  const [npsDialogOpen, setNpsDialogOpen] = useState(false);
   const hasInitialized = useRef(false);
   const isMounted = useRef(true);
   const pendingUpdatesRef = useRef<Set<Promise<void>>>(new Set());
@@ -90,6 +92,7 @@ export default function OnboardingProvider({
 
   const api = useBackendAPI();
   const pathname = usePathname();
+  const searchParams = useSearchParams();
   const router = useRouter();
   const { isLoggedIn } = useSupabase();
 
@@ -112,10 +115,65 @@ export default function OnboardingProvider({
   }, []);
 
   const isOnOnboardingRoute = pathname.startsWith("/onboarding");
+  // The public `/tour` demo is for unauthenticated prospects and must never
+  // trigger onboarding init/redirects (which would bounce a logged-in user with
+  // incomplete onboarding out of the tour).
+  const isOnPublicTour = pathname.startsWith("/tour");
+  // A Supabase recovery link signs the user in and lands them on
+  // /reset-password. They must stay there until the new password is set;
+  // bouncing an un-onboarded account to /onboarding would skip the password
+  // change and turn the reset link into a one-time sign-in link.
+  const isOnPasswordResetRoute = pathname.startsWith("/reset-password");
+  // Logged-in users sitting on the auth pages need to be routed onward by us;
+  // otherwise the signup/login pages show their `isLoggedIn` loader forever.
+  // Handling them here (instead of in useSignupPage/useLoginPage) avoids the
+  // /signup → / → /copilot → /onboarding bounce that flashes /copilot.
+  const isOnAuthRoute = pathname === "/signup" || pathname === "/login";
+  // When `/login?next=/profile` is hit, useLoginPage/useSignupPage fires its
+  // own redirect to the requested target. Skip our redirect in that window so
+  // the deep link isn't clobbered by the awaited completion check. Sanitize
+  // with the same helper the auth pages use — otherwise an unsafe value (e.g.
+  // `?next=https://evil.site`) would defer us here while the auth page drops
+  // it as `null`, deadlocking the user on the auth loader.
+  const hasPendingAuthDeepLink =
+    isOnAuthRoute && sanitizeAuthNext(searchParams.get("next")) !== null;
+
+  const fetchOnboarding = useCallback(async () => {
+    const onboarding = await resolveResponse(getV1OnboardingState());
+    const processedOnboarding = fromBackendUserOnboarding(onboarding);
+    if (isMounted.current) {
+      setState(processedOnboarding);
+    }
+    return processedOnboarding;
+  }, []);
+
+  // If a logged-in user navigates back to /signup or /login after the
+  // initialize-once effect already ran (e.g., browser back from /onboarding,
+  // manual URL edit), the guard below would early-return and leave them
+  // stranded on the auth page's `isLoggedIn` loader. Reset the guard on
+  // re-entry so the main effect re-runs and routes them away.
+  useEffect(() => {
+    if (isLoggedIn && isOnAuthRoute) {
+      hasInitialized.current = false;
+    }
+  }, [isLoggedIn, isOnAuthRoute]);
 
   useEffect(() => {
-    // Prevent multiple initializations
-    if (hasInitialized.current || !isLoggedIn) {
+    // Prevent multiple initializations. Skipped routes don't mark
+    // hasInitialized, so init re-runs on the next pathname change.
+    if (
+      hasInitialized.current ||
+      !isLoggedIn ||
+      isOnPublicTour ||
+      isOnPasswordResetRoute
+    ) {
+      return;
+    }
+
+    // Defer to the auth-page's own deep-link redirect (`?next=…`) instead of
+    // racing it. Don't mark hasInitialized so the next pathname change
+    // (after the auth page redirects) gets us properly initialized.
+    if (hasPendingAuthDeepLink) {
       return;
     }
 
@@ -123,32 +181,36 @@ export default function OnboardingProvider({
 
     async function initializeOnboarding() {
       try {
-        // Check onboarding enabled only for onboarding routes
-        if (isOnOnboardingRoute) {
-          const enabled = await api.isOnboardingEnabled();
-          if (!enabled) {
-            router.push("/marketplace");
-            return;
-          }
+        const { is_completed } = await resolveResponse(
+          getV1CheckIfOnboardingIsCompleted(),
+        );
+
+        const redirectTarget = decideOnboardingRedirect({
+          isCompleted: is_completed,
+          isOnOnboardingRoute,
+          isOnAuthRoute,
+          hasPendingAuthDeepLink,
+        });
+        if (redirectTarget) {
+          router.replace(redirectTarget);
+          return;
         }
 
-        const onboarding = await api.getUserOnboarding();
-        if (!onboarding) return;
-
-        const processedOnboarding = processOnboardingData(onboarding);
-        setState(processedOnboarding);
+        const onboarding = await fetchOnboarding();
 
         // Handle redirects for completed onboarding
         if (
           isOnOnboardingRoute &&
-          shouldRedirectFromOnboarding(
-            processedOnboarding.completedSteps,
-            pathname,
-          )
+          shouldRedirectFromOnboarding(onboarding.completedSteps, pathname)
         ) {
-          router.push("/marketplace");
+          router.replace("/copilot");
         }
       } catch (error) {
+        if (error instanceof ApiError && error.status === 401) {
+          hasInitialized.current = false;
+          return;
+        }
+
         console.error("Failed to initialize onboarding:", error);
 
         toast({
@@ -161,23 +223,61 @@ export default function OnboardingProvider({
     }
 
     initializeOnboarding();
-  }, [api, isOnOnboardingRoute, router, isLoggedIn, pathname]);
+  }, [
+    api,
+    isOnOnboardingRoute,
+    isOnAuthRoute,
+    hasPendingAuthDeepLink,
+    router,
+    isLoggedIn,
+    pathname,
+    isOnPublicTour,
+    isOnPasswordResetRoute,
+  ]);
+
+  const handleOnboardingNotification = useCallback(
+    (notification: WebSocketNotification) => {
+      if (!isLoggedIn || notification.type !== "onboarding") {
+        return;
+      }
+
+      fetchOnboarding().catch((error) => {
+        console.error(
+          "Failed to refresh onboarding after notification:",
+          error,
+        );
+      });
+    },
+    [fetchOnboarding, isLoggedIn],
+  );
+
+  useEffect(() => {
+    const detachMessage = api.onWebSocketMessage(
+      "notification",
+      handleOnboardingNotification,
+    );
+
+    if (isLoggedIn) {
+      api.connectWebSocket();
+    }
+
+    return () => {
+      detachMessage();
+    };
+  }, [api, handleOnboardingNotification, isLoggedIn]);
 
   const updateState = useCallback(
-    (newState: Omit<Partial<UserOnboarding>, "rewardedFor">) => {
-      if (!isLoggedIn || !isMounted.current) return;
+    (newState: LocalOnboardingStateUpdate) => {
+      if (!isLoggedIn) {
+        return;
+      }
 
-      // Update local state immediately
-      setState((prev) => {
-        if (!prev) {
-          return createInitialOnboardingState(newState);
-        }
-        return { ...prev, ...newState };
-      });
+      setState((prev) => updateOnboardingState(prev, newState));
 
       const updatePromise = (async () => {
         try {
-          await api.updateUserOnboarding(newState);
+          if (!isMounted.current) return;
+          await patchV1UpdateOnboardingState(newState);
         } catch (error) {
           console.error("Failed to update user onboarding:", error);
 
@@ -188,86 +288,55 @@ export default function OnboardingProvider({
         }
       })();
 
-      // Track this pending update
       pendingUpdatesRef.current.add(updatePromise);
 
       updatePromise.finally(() => {
         pendingUpdatesRef.current.delete(updatePromise);
       });
     },
-    [api, isLoggedIn, isMounted],
+    [toast, isLoggedIn, fetchOnboarding, api, setState],
   );
 
   const completeStep = useCallback(
-    (step: OnboardingStep) => {
-      if (!state?.completedSteps?.includes(step)) {
-        updateState({
-          completedSteps: [...(state?.completedSteps || []), step],
-        });
+    (step: FrontendOnboardingStep) => {
+      if (!isLoggedIn || state?.completedSteps?.includes(step)) {
+        return;
       }
+
+      const completionPromise = (async () => {
+        try {
+          await postV1CompleteOnboardingStep({ step });
+          await fetchOnboarding();
+        } catch (error) {
+          if (isMounted.current) {
+            console.error("Failed to complete onboarding step:", error);
+          }
+
+          toast({
+            title: "Failed to complete onboarding step",
+            variant: "destructive",
+          });
+        }
+      })();
+
+      pendingUpdatesRef.current.add(completionPromise);
+      completionPromise.finally(() => {
+        pendingUpdatesRef.current.delete(completionPromise);
+      });
     },
-    [state?.completedSteps, updateState],
+    [isLoggedIn, state?.completedSteps, fetchOnboarding, toast],
   );
-
-  const incrementRuns = useCallback(() => {
-    if (!state?.completedSteps) return;
-
-    const newRunCount = state.agentRuns + 1;
-    const consecutiveData = calculateConsecutiveDays(
-      state.lastRunAt,
-      state.consecutiveRunDays,
-    );
-
-    const milestoneSteps = getRunMilestoneSteps(
-      newRunCount,
-      consecutiveData.consecutiveRunDays,
-    );
-
-    // Show NPS dialog at 10 runs
-    if (newRunCount === 10) {
-      setNpsDialogOpen(true);
-    }
-
-    updateState({
-      agentRuns: newRunCount,
-      completedSteps: Array.from(
-        new Set([...state.completedSteps, ...milestoneSteps]),
-      ),
-      ...consecutiveData,
-    });
-  }, [state, updateState]);
 
   return (
     <OnboardingContext.Provider
-      value={{ state, updateState, step, setStep, completeStep, incrementRuns }}
+      value={{
+        state,
+        updateState,
+        step,
+        setStep,
+        completeStep,
+      }}
     >
-      <Dialog onOpenChange={setNpsDialogOpen} open={npsDialogOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>We&apos;d love your feedback</DialogTitle>
-            <DialogDescription>
-              You&apos;ve run 10 agents — amazing! We&apos;re constantly
-              improving the platform, and your thoughts help shape what we build
-              next. This 1-minute form is just a few quick questions to share
-              how things are going.
-            </DialogDescription>
-          </DialogHeader>
-          <DialogFooter className="justify-end">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => setNpsDialogOpen(false)}
-            >
-              Cancel
-            </Button>
-            <Link href="https://tally.so/r/w4El0b" target="_blank">
-              <Button type="button" onClick={() => setNpsDialogOpen(false)}>
-                Give Feedback
-              </Button>
-            </Link>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
       {children}
     </OnboardingContext.Provider>
   );

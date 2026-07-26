@@ -6,9 +6,9 @@ import { useToast } from "@/components/molecules/Toast/use-toast";
 import { useRouter } from "next/navigation";
 import * as Sentry from "@sentry/nextjs";
 import { useGetV2DownloadAgentFile } from "@/app/api/__generated__/endpoints/store/store";
-import { useOnboarding } from "@/providers/onboarding/onboarding-provider";
 import { analytics } from "@/services/analytics";
 import { LibraryAgent } from "@/app/api/__generated__/models/libraryAgent";
+import { agentGraphExportFilename, exportAsJSONFile } from "@/lib/utils";
 import { useQueryClient } from "@tanstack/react-query";
 
 interface UseAgentInfoProps {
@@ -18,7 +18,6 @@ interface UseAgentInfoProps {
 export const useAgentInfo = ({ storeListingVersionId }: UseAgentInfoProps) => {
   const { toast } = useToast();
   const router = useRouter();
-  const { completeStep } = useOnboarding();
   const queryClient = useQueryClient();
 
   const {
@@ -49,8 +48,6 @@ export const useAgentInfo = ({ storeListingVersionId }: UseAgentInfoProps) => {
       const data = response as LibraryAgent;
 
       if (isAddingAgentFirstTime) {
-        completeStep("MARKETPLACE_ADD_AGENT");
-
         await queryClient.invalidateQueries({
           queryKey: getGetV2ListLibraryAgentsQueryKey(),
         });
@@ -83,19 +80,10 @@ export const useAgentInfo = ({ storeListingVersionId }: UseAgentInfoProps) => {
     try {
       const { data: file } = await downloadAgent();
 
-      const jsonData = JSON.stringify(file, null, 2);
-      const blob = new Blob([jsonData], { type: "application/json" });
-      const url = window.URL.createObjectURL(blob);
-
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `agent_${storeListingVersionId}.json`;
-
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-
-      window.URL.revokeObjectURL(url);
+      exportAsJSONFile(
+        file as object,
+        agentGraphExportFilename(file, agentName),
+      );
 
       analytics.sendDatafastEvent("download_agent", {
         name: agentName,
